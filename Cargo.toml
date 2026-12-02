@@ -1,0 +1,21 @@
+[package]
+name = "govps-agent"
+version = "2.0.0"
+edition = "2021"
+description = "Ultra-lightweight Rust static monitoring agent for GoVPS"
+license = "MIT"
+repository = "https://github.com/lxk955/govps-agent"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
