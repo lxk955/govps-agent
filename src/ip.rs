@@ -30,27 +30,49 @@ struct IpState {
 pub struct PublicIpCache {
     state: Arc<Mutex<IpState>>,
     user_agent: String,
+    fallback_url: Option<String>,
 }
 
 impl PublicIpCache {
-    pub fn new(agent_version: &str) -> Self {
+    pub fn new(agent_version: &str, server_url: &str) -> Self {
+        let fallback_url = if server_url.starts_with("https://") {
+            Some(format!(
+                "{}/api/monitor/my-ip",
+                server_url.trim_end_matches('/')
+            ))
+        } else {
+            None
+        };
         Self {
             state: Arc::new(Mutex::new(IpState::default())),
             user_agent: format!("GoVPS-Agent/{agent_version}"),
+            fallback_url,
         }
     }
 
-    /// 非阻塞获取公网 IP：命中 1 小时缓存直接返回，否则后台异步探测（失败冷却 5 分钟）。
+    /// 优先零延迟本地路由表查直连公网 IPv4/IPv6（零外部发包）；仅 NAT 内网时异步查公网 IP，命中缓存 1h、失败冷却 5m。
     pub fn get(&self) -> String {
         let now = Instant::now();
-        let mut should_spawn = false;
-        let current = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let (Some(ip), Some(ts)) = (&st.cached, st.last_attempt) {
                 if now.duration_since(ts) < CACHE_TTL {
                     return ip.clone();
                 }
             }
+        }
+
+        // 快速同步路径：本地 UDP connect 只查内核路由表（<0.1ms、不发网络包），直连 VPS 首次心跳即带公网 IP
+        if let Some(local_ip) = probe_local_public_ip() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cached = Some(local_ip.clone());
+            st.last_attempt = Some(now);
+            return local_ip;
+        }
+
+        let mut should_spawn = false;
+        let current = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let cooled_down = st
                 .last_attempt
                 .map(|ts| now.duration_since(ts) >= RETRY_COOLDOWN)
@@ -65,8 +87,9 @@ impl PublicIpCache {
         if should_spawn {
             let state = Arc::clone(&self.state);
             let ua = self.user_agent.clone();
+            let fallback_url = self.fallback_url.clone();
             thread::spawn(move || {
-                let probed = probe_public_ip(&ua);
+                let probed = probe_external_public_ip(&ua, fallback_url.as_deref());
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ip) = probed {
                     st.cached = Some(ip);
@@ -109,7 +132,6 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
     {
         return false;
     }
-    // 0.0.0.0/8 ("this network")
     if o[0] == 0 {
         return false;
     }
@@ -137,34 +159,27 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
-    // Link-local fe80::/10
     if (segs[0] & 0xffc0) == 0xfe80 {
         return false;
     }
-    // Site-local (deprecated) fec0::/10
     if (segs[0] & 0xffc0) == 0xfec0 {
         return false;
     }
-    // Unique local fc00::/7
     if (segs[0] & 0xfe00) == 0xfc00 {
         return false;
     }
-    // Documentation 2001:db8::/32
     if segs[0] == 0x2001 && segs[1] == 0x0db8 {
         return false;
     }
-    // IPv4-mapped ::ffff:0:0/96 -> validate underlying v4
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_v4(v4);
     }
-    // Global unicast 2000::/3
     (segs[0] & 0xe000) == 0x2000
 }
 
-fn probe_public_ip(user_agent: &str) -> Option<String> {
-    // 1. 优先通过 UDP connect 获取直连公网 IPv4（零外部请求）
+fn probe_local_public_ip() -> Option<String> {
+    // 1. 直连公网 IPv4（不发包，仅查内核默认路由源地址）
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(local) = sock.local_addr() {
                 if let Some(ip) = is_valid_public_ip(&local.ip().to_string()) {
@@ -173,22 +188,42 @@ fn probe_public_ip(user_agent: &str) -> Option<String> {
             }
         }
     }
+    // 2. 纯 IPv6 直连 VPS
+    if let Ok(sock) = UdpSocket::bind("[::]:0") {
+        if sock.connect("[2606:4700:4700::1111]:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if let Some(ip) = is_valid_public_ip(&local.ip().to_string()) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
 
+fn probe_external_public_ip(user_agent: &str, fallback_url: Option<&str>) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(3))
         .timeout_read(Duration::from_secs(3))
         .timeout(Duration::from_secs(4))
         .build();
 
-    // 2. NAT/内网环境下查询公网 IPv4
+    // 1. NAT/内网环境下查询公网 IPv4
     for url in V4_URLS {
         if let Some(ip) = fetch_ip_from_url(&agent, url, user_agent) {
             return Some(ip);
         }
     }
 
-    // 3. 纯 IPv6 VPS 查询公网 IPv6
+    // 2. 纯 IPv6 NAT 查询公网 IPv6
     for url in V6_URLS {
+        if let Some(ip) = fetch_ip_from_url(&agent, url, user_agent) {
+            return Some(ip);
+        }
+    }
+
+    // 3. 第三方探测站受限（如国内 NAT 机）时回退向 GoVPS 服务端查询自身出口 IP
+    if let Some(url) = fallback_url {
         if let Some(ip) = fetch_ip_from_url(&agent, url, user_agent) {
             return Some(ip);
         }

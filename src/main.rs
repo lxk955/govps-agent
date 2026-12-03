@@ -7,7 +7,7 @@ use std::env;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -61,9 +61,19 @@ struct ReportResponse {
 }
 
 fn clean_env_value(raw: &str, prefix: &str) -> String {
-    let mut s = raw.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+    let mut s = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string();
     while let Some(rest) = s.strip_prefix(prefix) {
-        s = rest.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+        s = rest
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
     }
     s
 }
@@ -94,8 +104,14 @@ fn resolve_server_url() -> String {
 
 fn install_signal_handlers() {
     unsafe {
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 }
 
@@ -150,7 +166,7 @@ fn main() {
     let mut collector = MetricsCollector::new();
     collector.prime();
 
-    let ip_cache = PublicIpCache::new(AGENT_VERSION);
+    let ip_cache = PublicIpCache::new(AGENT_VERSION, &server_url);
     let mut ping_tracker = PingTracker::new(ping_count, ping_window, ping_enabled);
     let mut updater = Updater::new(auto_update);
 
@@ -211,7 +227,8 @@ fn main() {
         .build();
 
     let report_url = format!("{server_url}/api/monitor/report");
-    let user_agent = format!("Mozilla/5.0 (compatible; GoVPS-Agent/{AGENT_VERSION}; +https://govps.xyz)");
+    let user_agent =
+        format!("Mozilla/5.0 (compatible; GoVPS-Agent/{AGENT_VERSION}; +https://govps.xyz)");
 
     println!(
         "[GoVPS] Agent v{AGENT_VERSION} (Rust) 启动成功 (自动更新: {}, 三网测速: {})",
@@ -219,23 +236,26 @@ fn main() {
         if ping_enabled { "已启用" } else { "已禁用" }
     );
 
-    let mut cycle: u64 = 0;
-    let mut cached_ping_stats: Vec<PingStat> = Vec::new();
-
-    // 首次异步预热公网 IP 缓存
+    // 三网测速独立在后台线程每 30 秒采样，永不阻塞 10 秒心跳主循环
+    let shared_pings = ping_tracker.spawn_background(&STOP_FLAG);
+    // 预热公网 IP 缓存（直连 VPS 同步秒出，NAT 机后台异步）
     let _ = ip_cache.get();
 
+    let heartbeat_interval = Duration::from_secs(10);
+    let mut cycle: u64 = 0;
+    let mut consecutive_errors: u64 = 0;
+
     while !STOP_FLAG.load(Ordering::SeqCst) {
+        let loop_start = Instant::now();
         let cpu = collector.read_cpu();
         let mem = read_mem_info();
         let disk = read_disk_info();
         let net = collector.read_net();
         let uptime = read_uptime();
-
-        // 每 30 秒执行一次三网测速（主循环 10 秒，每 3 轮执行一次）
-        if cycle % 3 == 0 {
-            cached_ping_stats = ping_tracker.probe_all();
-        }
+        let ping_stats = shared_pings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         cycle = cycle.wrapping_add(1);
 
         let payload = ReportPayload {
@@ -261,7 +281,7 @@ fn main() {
             arch: os_info.arch.clone(),
             agent_version: AGENT_VERSION.to_string(),
             auto_update,
-            ping_stats: cached_ping_stats.clone(),
+            ping_stats,
             public_ip: ip_cache.get(),
         };
 
@@ -274,6 +294,12 @@ fn main() {
                 .send_string(&body)
             {
                 Ok(resp) => {
+                    if consecutive_errors > 0 {
+                        println!(
+                            "[GoVPS] 上报已恢复正常（此前连续失败 {consecutive_errors} 次）"
+                        );
+                        consecutive_errors = 0;
+                    }
                     if resp.status() == 200 {
                         let mut text = String::new();
                         let _ = resp.into_reader().take(4096).read_to_string(&mut text);
@@ -291,17 +317,24 @@ fn main() {
                     }
                 }
                 Err(e) => {
-                    eprintln!("[GoVPS] 数据上报异常: {e}");
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    // 节流异常日志：首次及每 30 次连续失败打印一次，防止断网刷爆 journald
+                    if consecutive_errors == 1 || consecutive_errors % 30 == 0 {
+                        eprintln!("[GoVPS] 数据上报异常 (连续第 {consecutive_errors} 次): {e}");
+                    }
                 }
             }
         }
 
-        // 每小时兜底检测一次自更新（360 * 10s = 1h）
+        // 每小时兜底 HEAD 轻量检测一次自更新（360 * 10s = 1h，0 字节正文）
         if cycle % 360 == 0 && auto_update {
             updater.check_and_apply(&http, &server_url, &token, AGENT_VERSION, None);
         }
 
-        sleep_interruptible(Duration::from_secs(10));
+        let sleep_dur = heartbeat_interval.saturating_sub(loop_start.elapsed());
+        if !sleep_dur.is_zero() {
+            sleep_interruptible(sleep_dur);
+        }
     }
 }
 

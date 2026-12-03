@@ -10,11 +10,15 @@ const VIRTUAL_IFACE_PREFIXES: &[&str] = &[
     "br-",
     "veth",
     "virbr",
+    "lxcbr",
+    "incusbr",
     "tun",
     "tap",
+    "utun",
     "wg",
     "warp",
     "tailscale",
+    "zt",
     "cni",
     "flannel",
     "cali",
@@ -117,10 +121,6 @@ impl MetricsCollector {
             self.prev_cpu = Some((idle_now, total_now));
         } else if cores > 0 {
             cpu_pct = round2((load_1 / cores as f64) * 100.0).clamp(0.0, 100.0);
-        }
-
-        if cpu_pct <= 0.0 && load_1 > 0.0 && cores > 0 {
-            cpu_pct = round2((load_1 / cores as f64) * 100.0).clamp(0.1, 100.0);
         }
 
         CpuInfo {

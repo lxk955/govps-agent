@@ -1,6 +1,6 @@
 use std::ffi::CString;
-use std::fs::{self, Permissions};
-use std::io::Read;
+use std::fs::{self, File, Permissions};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ impl Updater {
         }
     }
 
-    /// 检测并执行平滑自更新：仅 HTTPS + 强校验 X-Agent-SHA256 + --version 自检 + 原子替换 + 原地 execv 重载。
+    /// 检测并执行平滑自更新：仅 HTTPS + HEAD 轻量预检 + 流式落盘边写边算 X-Agent-SHA256 + --version 自检 + 原子替换 + 原地 execv 重载。
     pub fn check_and_apply(
         &mut self,
         http: &ureq::Agent,
@@ -75,7 +75,10 @@ impl Updater {
             return;
         }
 
-        let update_url = format!("{}/api/monitor/agent-bin/{arch}", server_url.trim_end_matches('/'));
+        let update_url = format!(
+            "{}/api/monitor/agent-bin/{arch}",
+            server_url.trim_end_matches('/')
+        );
         let tmp_path = install_dir.join("govps-agent.new");
 
         match download_and_verify(
@@ -117,9 +120,44 @@ fn download_and_verify(
     target_version: Option<&str>,
     tmp_path: &Path,
 ) -> Result<Option<String>, String> {
+    let ua = format!("GoVPS-Agent/{current_version}");
+
+    // 1. 先发 HEAD 轻量预检版本头（0 字节正文），版本已最新直接退出，避免每小时白拉流或断开长连接
+    let head = http
+        .head(update_url)
+        .set("User-Agent", &ua)
+        .set("X-Node-Token", token)
+        .timeout(Duration::from_secs(10))
+        .call()
+        .map_err(|e| format!("版本预检失败: {e}"))?;
+
+    if head.status() != 200 {
+        return Err(format!("HEAD HTTP {}", head.status()));
+    }
+
+    if let Some(remote_ver) = head.header("X-Agent-Version") {
+        if remote_ver.trim() == current_version {
+            return Ok(None);
+        }
+        if let Some(expected_ver) = target_version {
+            if !expected_ver.is_empty() && remote_ver.trim() != expected_ver.trim() {
+                return Err(format!(
+                    "版本头不一致: 期望 {expected_ver}, 实际 {remote_ver}"
+                ));
+            }
+        }
+    }
+
+    let head_sha = head
+        .header("X-Agent-SHA256")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64)
+        .ok_or_else(|| "HEAD 缺少有效的 X-Agent-SHA256 校验头".to_string())?;
+
+    // 2. 确认有新版后再 GET，边流式写临时文件边增量计算 SHA256（仅占 8KB 栈缓冲，64MB 小鸡无内存尖峰）
     let resp = http
         .get(update_url)
-        .set("User-Agent", &format!("GoVPS-Agent/{current_version}"))
+        .set("User-Agent", &ua)
         .set("X-Node-Token", token)
         .timeout(Duration::from_secs(30))
         .call()
@@ -133,37 +171,19 @@ fn download_and_verify(
         if remote_ver.trim() == current_version {
             return Ok(None);
         }
-        if let Some(expected_ver) = target_version {
-            if !expected_ver.is_empty() && remote_ver.trim() != expected_ver.trim() {
-                return Err(format!(
-                    "版本头不一致: 期望 {expected_ver}, 实际 {remote_ver}"
-                ));
-            }
-        }
     }
 
     let expected_sha = resp
         .header("X-Agent-SHA256")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| s.len() == 64)
-        .ok_or_else(|| "缺少有效的 X-Agent-SHA256 校验头".to_string())?;
+        .unwrap_or(head_sha);
 
-    let mut data = Vec::new();
-    resp.into_reader()
-        .take((MAX_BIN_BYTES + 1) as u64)
-        .read_to_end(&mut data)
-        .map_err(|e| format!("读取二进制流失败: {e}"))?;
-
-    if data.is_empty() || data.len() > MAX_BIN_BYTES {
-        return Err(format!("二进制体积异常: {} bytes", data.len()));
-    }
-
-    let actual_sha = sha256_hex(&data);
+    let actual_sha = stream_to_file_with_sha256(resp.into_reader(), tmp_path, MAX_BIN_BYTES)?;
     if actual_sha != expected_sha {
         return Err("SHA256 校验不匹配，已拒绝更新".to_string());
     }
 
-    fs::write(tmp_path, &data).map_err(|e| format!("写入临时文件失败: {e}"))?;
     fs::set_permissions(tmp_path, Permissions::from_mode(0o755))
         .map_err(|e| format!("设置执行权限失败: {e}"))?;
 
@@ -183,16 +203,55 @@ fn download_and_verify(
     Ok(Some(ver_line))
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
+fn stream_to_file_with_sha256<R: Read>(
+    mut reader: R,
+    tmp_path: &Path,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut file = File::create(tmp_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
     let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
+    let mut buf = [0u8; 8192];
+    let mut total: usize = 0;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取二进制流失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            return Err(format!("二进制体积超出上限: >{max_bytes} bytes"));
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+    }
+
+    if total == 0 {
+        return Err("二进制为空 (0 bytes)".to_string());
+    }
+    file.flush()
+        .map_err(|e| format!("刷新临时文件失败: {e}"))?;
+    Ok(digest_to_hex(hasher.finalize()))
+}
+
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    let bytes = digest.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+#[cfg(test)]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    digest_to_hex(hasher.finalize())
 }
 
 fn exec_self(exe_path: &PathBuf) {
@@ -220,6 +279,7 @@ fn exec_self(exe_path: &PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn test_sha256_hex() {
@@ -227,6 +287,21 @@ mod tests {
             sha256_hex(b"hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn test_stream_to_file_with_sha256_and_limit() {
+        let tmp = std::env::temp_dir().join(format!("govps-stream-test-{}.bin", std::process::id()));
+        let got = stream_to_file_with_sha256(Cursor::new(b"hello"), &tmp, 1024).unwrap();
+        assert_eq!(
+            got,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(fs::read(&tmp).unwrap(), b"hello");
+
+        let too_big = stream_to_file_with_sha256(Cursor::new(b"1234567890"), &tmp, 5);
+        assert!(too_big.is_err());
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]

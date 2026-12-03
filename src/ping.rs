@@ -2,10 +2,16 @@ use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::net::Ipv4Addr;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+
+const HOST_PROBE_BUDGET: Duration = Duration::from_secs(4);
+const PACKET_TIMEOUT: Duration = Duration::from_millis(800);
+const FAST_FAIL_CONSECUTIVE_MISSES: u32 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PingStat {
@@ -19,6 +25,13 @@ struct PingRound {
     sent: u32,
     recv: u32,
     rtt_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NativeProbeOutcome {
+    Done(PingRound),
+    NoIpv4Route,
+    PermissionDenied,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +70,37 @@ impl PingTracker {
             enabled,
             records: HashMap::new(),
         }
+    }
+
+    /// 独立后台线程每 30 秒执行一次三网测速，与 10 秒心跳主循环完全解耦，永不阻塞上报。
+    pub fn spawn_background(
+        mut self,
+        stop_flag: &'static AtomicBool,
+    ) -> Arc<Mutex<Vec<PingStat>>> {
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        if !self.enabled {
+            return shared;
+        }
+        let writer = Arc::clone(&shared);
+        thread::spawn(move || {
+            let interval = Duration::from_secs(30);
+            while !stop_flag.load(Ordering::SeqCst) {
+                let started = Instant::now();
+                let stats = self.probe_all();
+                if let Ok(mut guard) = writer.lock() {
+                    *guard = stats;
+                }
+                let remaining = interval.saturating_sub(started.elapsed());
+                let step = Duration::from_millis(250);
+                let mut left = remaining;
+                while left > Duration::ZERO && !stop_flag.load(Ordering::SeqCst) {
+                    let s = left.min(step);
+                    thread::sleep(s);
+                    left = left.saturating_sub(s);
+                }
+            }
+        });
+        shared
     }
 
     pub fn probe_all(&mut self) -> Vec<PingStat> {
@@ -159,22 +203,27 @@ fn probe_carrier(hosts: &[&str], count: u32, icmp_id: u16) -> Option<PingRound> 
 
 fn probe_host(host: &str, count: u32, icmp_id: u16) -> Option<PingRound> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        if let Some(round) = probe_icmp_native(ip, count, icmp_id) {
-            return Some(round);
+        match probe_icmp_native(ip, count, icmp_id) {
+            NativeProbeOutcome::Done(round) => return Some(round),
+            // 纯 IPv6 小鸡没有 IPv4 默认路由，直接跳过而不刷假 100% 丢包
+            NativeProbeOutcome::NoIpv4Route => return None,
+            NativeProbeOutcome::PermissionDenied => {}
         }
     }
     probe_via_ping_cmd(host, count)
 }
 
 /// 优先尝试 Linux 原生 ICMP socket（先非特权 SOCK_DGRAM，再 CAP_NET_RAW 的 SOCK_RAW），
-/// 零子进程开销、无需系统安装 iputils-ping。
-fn probe_icmp_native(target: Ipv4Addr, count: u32, icmp_id: u16) -> Option<PingRound> {
-    let (fd, is_raw) = open_icmp_socket()?;
+/// 零子进程开销、无需系统安装 iputils-ping，并严格约束单目标总耗时防止丢包拖慢切换。
+fn probe_icmp_native(target: Ipv4Addr, count: u32, icmp_id: u16) -> NativeProbeOutcome {
+    let Some((fd, is_raw)) = open_icmp_socket() else {
+        return NativeProbeOutcome::PermissionDenied;
+    };
     let _guard = FdGuard(fd);
 
     let tv = libc::timeval {
         tv_sec: 0,
-        tv_usec: 250_000,
+        tv_usec: 200_000,
     };
     unsafe {
         libc::setsockopt(
@@ -192,12 +241,17 @@ fn probe_icmp_native(target: Ipv4Addr, count: u32, icmp_id: u16) -> Option<PingR
         s_addr: u32::from_ne_bytes(target.octets()),
     };
 
+    let host_deadline = Instant::now() + HOST_PROBE_BUDGET;
     let mut sent = 0u32;
     let mut recv = 0u32;
+    let mut consecutive_misses = 0u32;
     let mut rtt_sum = 0.0f64;
     let mut recv_buf = [0u8; 256];
 
     for seq in 1..=(count as u16) {
+        if Instant::now() >= host_deadline {
+            break;
+        }
         let packet = build_icmp_echo_request(icmp_id, seq);
         let send_time = Instant::now();
         let n = unsafe {
@@ -212,15 +266,38 @@ fn probe_icmp_native(target: Ipv4Addr, count: u32, icmp_id: u16) -> Option<PingR
         };
         if n < 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EPERM) || err.raw_os_error() == Some(libc::EACCES) {
-                return None;
+            match err.raw_os_error() {
+                Some(libc::EPERM) | Some(libc::EACCES) => {
+                    return NativeProbeOutcome::PermissionDenied;
+                }
+                Some(libc::ENETUNREACH)
+                | Some(libc::EHOSTUNREACH)
+                | Some(libc::EAFNOSUPPORT)
+                | Some(libc::EADDRNOTAVAIL) => {
+                    if recv == 0 {
+                        return NativeProbeOutcome::NoIpv4Route;
+                    }
+                    sent += 1;
+                    consecutive_misses += 1;
+                    if consecutive_misses >= FAST_FAIL_CONSECUTIVE_MISSES {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {
+                    sent += 1;
+                    consecutive_misses += 1;
+                    if recv == 0 && consecutive_misses >= FAST_FAIL_CONSECUTIVE_MISSES {
+                        break;
+                    }
+                    continue;
+                }
             }
-            sent += 1;
-            continue;
         }
         sent += 1;
 
-        let deadline = send_time + Duration::from_secs(1);
+        let deadline = (send_time + PACKET_TIMEOUT).min(host_deadline);
+        let mut got_reply = false;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -251,15 +328,26 @@ fn probe_icmp_native(target: Ipv4Addr, count: u32, icmp_id: u16) -> Option<PingR
             if match_icmp_echo_reply(slice, is_raw, icmp_id, seq) {
                 recv += 1;
                 rtt_sum += send_time.elapsed().as_secs_f64() * 1000.0;
+                got_reply = true;
                 break;
             }
         }
 
-        if seq < count as u16 {
+        if got_reply {
+            consecutive_misses = 0;
+        } else {
+            consecutive_misses += 1;
+            // 全不通节点连续 3 包零响应即快速切备用目标，避免在死 IP 上空耗 10 秒
+            if recv == 0 && consecutive_misses >= FAST_FAIL_CONSECUTIVE_MISSES {
+                break;
+            }
+        }
+
+        if seq < count as u16 && Instant::now() < host_deadline {
             let elapsed = send_time.elapsed();
             let pacing = Duration::from_millis(200);
             if elapsed < pacing {
-                thread::sleep(pacing - elapsed);
+                thread::sleep((pacing - elapsed).min(host_deadline.saturating_duration_since(Instant::now())));
             }
         }
     }
@@ -269,7 +357,7 @@ fn probe_icmp_native(target: Ipv4Addr, count: u32, icmp_id: u16) -> Option<PingR
     } else {
         0.0
     };
-    Some(PingRound {
+    NativeProbeOutcome::Done(PingRound {
         sent,
         recv,
         rtt_ms: avg_rtt,
@@ -350,12 +438,11 @@ fn match_icmp_echo_reply(buf: &[u8], is_raw: bool, expected_id: u16, expected_se
     if is_raw {
         reply_id == expected_id && reply_seq == expected_seq
     } else {
-        // Linux SOCK_DGRAM ICMP socket 由内核重写 ICMP identifier 并自动过滤属于本 socket 的回包
         reply_seq == expected_seq
     }
 }
 
-/// 降级路径：仅在原生 ICMP socket 受限（例如无特权 --user 模式且内核关闭 ping_group_range）时尝试系统 ping。
+/// 降级路径：仅在原生 ICMP socket 权限受限时尝试系统 ping。
 fn probe_via_ping_cmd(host: &str, count: u32) -> Option<PingRound> {
     let count_str = count.to_string();
     let run = |with_interval: bool| {
@@ -364,19 +451,22 @@ fn probe_via_ping_cmd(host: &str, count: u32) -> Option<PingRound> {
         if with_interval {
             cmd.arg("-i").arg("0.2");
         }
-        cmd.arg("-W").arg("1").arg(host);
+        cmd.arg("-W").arg("1").arg("-w").arg("4").arg(host);
         cmd.env("LC_ALL", "C").env("LANG", "C").env_remove("LANGUAGE");
         cmd.output()
     };
 
     let output = match run(true) {
         Ok(out) => {
-            if !out.status.success()
-                && String::from_utf8_lossy(&out.stderr)
-                    .to_lowercase()
-                    .contains("invalid")
-            {
-                run(false).ok()?
+            let stderr_low = String::from_utf8_lossy(&out.stderr).to_lowercase();
+            if !out.status.success() && stderr_low.contains("network is unreachable") {
+                return None;
+            }
+            if !out.status.success() && stderr_low.contains("invalid") {
+                let mut cmd = Command::new("ping");
+                cmd.arg("-c").arg(&count_str).arg("-W").arg("1").arg(host);
+                cmd.env("LC_ALL", "C").env("LANG", "C").env_remove("LANGUAGE");
+                cmd.output().ok()?
             } else {
                 out
             }

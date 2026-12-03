@@ -7,18 +7,19 @@
 - **原生 ICMP 测速**：内置轻量原生 ICMP socket 进行三网延迟与丢包滑动窗口采样（受限时自动降级系统 `ping`），零子进程开销。
 - **透明安全**：源码极简（仅 5 个常见依赖 crate：`libc`、`serde`、`serde_json`、`sha2`、`ureq`），仅发起出站 HTTPS 上报，不包含任何远程命令执行、SSH 或反弹壳能力；自动更新严格校验 `HTTPS` + `X-Agent-SHA256` + 新二进制 `--version` 自检后原子替换。
 
-## 一键安装
+## 一键安装 / 升级 / 卸载
 
-在 [govps.xyz/monitor](https://govps.xyz/monitor) 创建节点获取专属 Token 后执行：
-
-```sh
-curl -fsSL https://govps.xyz/agent.sh | sudo sh -s <YOUR_TOKEN>
-```
-
-卸载：
+在 [govps.xyz/monitor](https://govps.xyz/monitor) 创建节点获取专属 Token 后执行（脚本自动处理 `root` / `sudo` 权限）：
 
 ```sh
-sudo sh /opt/govps-agent/agent.sh --uninstall
+# 安装
+curl -fsSL https://govps.xyz/agent.sh | sh -s <YOUR_TOKEN>
+
+# 手动升级
+curl -fsSL https://govps.xyz/agent.sh | sh -s update
+
+# 卸载
+sh /opt/govps-agent/agent.sh uninstall
 ```
 
 ## 从源码自行编译与核验
